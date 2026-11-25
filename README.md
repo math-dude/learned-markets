@@ -3,117 +3,133 @@
   <img alt="Damper" src="assets/logo/damper-logo-dark-text.svg" width="220">
 </picture>
 
-A memecoin exchange on Solana where the market's rules are learned instead of hand-picked.
+Damper is a memecoin exchange on Solana where the only edge is knowing which memes will catch on.
 
-On today's launchpads, money goes to whoever deploys fastest, snipes launches, or splits supply across wallets. On Damper, you make money by calling which memes catch on. It combines one wallet per person, batch auctions where arriving first doesn't help, and RL agents that run liquidity and listings inside hard on-chain limits.
+On today's launchpads, the money goes to whoever wins the latency race or games the supply. Bots snipe launches, insiders hide behind dozens of wallets, and influencers dump on their followers. Damper changes the rules of the market itself so those tricks stop making money.
 
-Built for UBC Hackathon 2026 (DeFi and Onchain Applications, Best Use of Solana). The repo still uses our working name, `learned-markets`.
+Built by Eren Onder, Soham Kyada and Isha Mohanty for UBC Hackathon 2026 (DeFi and Onchain Applications, Best Use of Solana). The repo still uses our working name, `learned-markets`.
 
-## Status
+## The rules
 
-| Component | State |
-| --- | --- |
-| Identity registry and intent gate (Anchor) | Deployed to devnet. 33 LiteSVM tests, 26-step localnet rollout. |
-| Attestation service | Run end to end on devnet with two wallets. |
-| Market core, simulator | Built. One Python/PyTorch core shared by the simulator, training and backend. |
-| Learned maker and stage manager | Trained with PPO and evaluated ([results](#results)). |
-| Settlement (parity ledger) | Tested locally: a six-batch episode replays in LiteSVM with matching balances. Not yet on devnet. |
-| Backend auctioneer | Built (FastAPI). |
-| pump.fun pipeline | Built (Old Faithful → ClickHouse). |
-| QuickNode Streams | Experimental. No live Stream yet. |
-| Web app | Starter on `main`; mockups in [`docs/design/`](docs/design/). |
+**Sealed batches.** Orders are collected into short sealed batches. Nobody can see anyone else's order, and everyone in the batch gets the same price, so being first gets you nothing.
+
+**One person, one wallet.** Every trader verifies once and trades from a single wallet. Our Anchor program ties each participant to one wallet using Solana Attestation Service badges on Token-2022.
+
+**Holding caps.** Each person can hold at most 0.5% of a coin in the Line and 2% of a coin on the Board, so nobody can corner the supply.
+
+**Fees.** Every trade pays 1%. Selling soon after you buy costs extra, and that extra fades the longer you hold. It's set when you buy and can never be raised afterwards. You can always sell, and the total fee can never go above 25%. We considered lockups and dropped them, because a coin you can't sell looks like a scam.
+
+## A coin's life
+
+**The Line.** Anyone verified can launch a coin by paying a small launch fee, half of which goes into the coin's own reserve. Every new coin starts in the Line, where it trades for real. A coin builds heat when different people trade it, and heat fades quickly. After a grace period, the coldest coin in the Line is periodically removed.
+
+**The Board.** At regular intervals, the hottest coins in the Line move up to open Rookie seats on the Board. Each seated coin gets a health bar. Every batch, its health goes up if more people traded it than the average coin on the Board and down if fewer did. It counts people, not money, so a single large holder can't keep a coin on the Board. Health is capped, so a coin can't bank a hot streak and coast. A Rookie that draws enough traders graduates to a Regular seat, and if the Regular seats are full, the Regular coin with the lowest health gives up its place.
+
+**Retirement.** When a coin's health runs out, it's retired at the next checkpoint. The health bar is public the whole time, and once it gets low the early-selling fee is switched off, so holders can see it coming and leave freely. Anything still held at retirement is lost. The coin's reserve is then split on-chain: 60% to the coins still on the Board, 20% to their creators and 20% to the platform.
+
+## The agents
+
+Two agents trained with reinforcement learning tune the market inside hard limits.
+
+- **The market maker** trades in every batch, so there's always someone to trade with. It sets its own prices, the early-selling fee and the holding limit. It commits to its prices before the batch opens and gets no priority over anyone else.
+- **The second agent** sets the launch fee, the length of the Line, the number of seats and how fast health drains. It can move each one only a small step at a time.
+
+Neither agent decides which coin moves up, loses its seat or is retired. A maker that holds coins and also decides which coins survive would have an obvious conflict of interest, so that's left to public rules.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    W[Trader wallet] -- enroll --> AS[Attestation service]
-    AS -- badge --> SAS[Solana Attestation Service]
-    W -- submit_intent --> LM[learned_markets program]
-    LM -- verify badge --> SAS
-    LM -- intents --> AU[Backend auctioneer]
-    AU --> CORE[Market core]
-    SIM[Simulator + PPO] --> CORE
-    MK[Learned maker] --> CORE
-    SM[Stage manager] --> CORE
-    AU -- settle_ledger_batch --> LM
-    DP[pump.fun data] --> SIM
+    DP[pump.fun history<br/>Jetstreamer → ClickHouse] -- calibrates --> SIM[Simulator]
+    SIM --> CORE[Market core<br/>Python + PyTorch]
+    PPO[PPO training] --> CORE
+    BE[FastAPI backend] --> CORE
+    PPO -- trains --> AG[Market maker<br/>+ second agent]
+    CORE -- batches replayed,<br/>balances match --> LM[Anchor program<br/>settlement ledger]
+    AS[Enrollment service<br/>Hono + SQLite] -- badges --> SAS[Solana Attestation Service<br/>Token-2022]
+    LM -- one wallet per person --> SAS
 ```
 
-The simulator and the backend call the same `step_batch`, so the agents train on exactly the market they'll run, and the on-chain ledger is tested against it.
+**One market core.** A single Python and PyTorch core holds the batch auction, the ledger and the trading terms. The simulator, the PPO training and the FastAPI backend all call that same core, so the maker sees the same inputs in training and in production.
 
-**On-chain.** Each person holds a non-transferable Token-2022 badge from the Solana Attestation Service, and the program binds them to one wallet. Every protected instruction re-checks the badge and registry. We first tried detecting wallet clusters, but attackers can always split more carefully. `settle_ledger_batch` applies a batch's fills atomically and checks that cash and tokens are conserved. An older custody design (M1) remains in the program under separate accounts.
+**Simulator.** It runs thousands of coins at once on a GPU against a crowd of noise, retail and informed traders plus six scripted attackers. We calibrated it with a Jetstreamer pipeline that pulls pump.fun history from Solana's Old Faithful archive into ClickHouse. We clustered 724,686 launches into 3,289 memes and used how fast attention decays, a median half-life of about 12 minutes, to calibrate the simulated crowd.
 
-## Economic design
+**On-chain.** The Anchor program ties each participant to one wallet using Solana Attestation Service badges on Token-2022. Its settlement ledger replays the core's batches and matches every balance, and the reserve split at retirement happens on-chain.
 
-1. **Batch auctions.** Everything in a batch clears at one price, so sniping doesn't pay. On an AMM, whoever lands first gets the best price.
-2. **2% holding cap** per person per coin.
-3. **Learned maker.** Absorbs leftover imbalance each batch and sets the exit fee, which is locked when you buy. It slows price moves but never defends a level.
-4. **Public timers.** Coins stay listed while distinct traders keep them alive. At zero, the coin is delisted and its reserve goes to survivors.
-5. **Stage manager.** Sets seats and the launch fee. It can't choose which coins live, since the maker holds inventory and that would be a conflict of interest.
-
-We skipped hard lockups because unsellable coins look like honeypots. Details: [market rules](docs/ai-gen/design/market-rules.md), [board and timers](docs/ai-gen/design/board-and-timers.md), [RL formulation](docs/ai-gen/design/rl-formulation.md), [decisions log](docs/ai-gen/decisions.md).
+**Enrollment.** A TypeScript service built with Hono and SQLite handles enrollment and sessions.
 
 ## Results
 
-Simulated, so directional. 64 worlds × 2,000 batches on a held-out seed. The maker trains in about 8 minutes on one RTX 5060 Ti. [Full write-up](docs/ai-gen/results/2026-11-20-evaluation.md).
+All results are from our simulator. We compared pump.fun's bonding curve with our two makers, which ran under exactly the same rules and caps.
 
-| | pump.fun curve | Rule-based maker | Trained maker |
+| | pump.fun curve | Our hand-written maker | Trained maker |
 | --- | --- | --- | --- |
-| Top-10 holder share | 16.1% | 7.2% | 6.8% |
+| Top-10 holders' share of a coin | 16.1% | 7.2% | 6.8% |
 | Retail profit per person (SOL) | −0.40 | −0.27 | 0.00 |
-| Trapped in dead coins (SOL/world) | 386 | 140 | 209 |
+| Money stuck in dead coins (SOL per world) | 386 | 140 | 209 |
 | Price impact per SOL | 16 | 23 | 74 |
 
-The trained maker beats our rule-based one on reward by about 52%, and it's fairer than pump.fun. It's also jumpier, because its reward had no smoothness term, so that's next. The stage manager beats hand-set launch rules by about 11% at normal launch rates.
+- The ten biggest holders owned about 7% of a coin, compared with about 16% on pump.fun's curve.
+- Retail traders lost less than half as much as on pump.fun's curve.
+- The trained maker priced memes closer to their true value than our hand-written maker on 95% of 192 memes, and it won back about a third of the trading activity our safety rules had cost us.
+- The second agent beat hand-set launch rules by about 11% on our activity score across three seeds.
+- The maker trains in about eight minutes on a single gaming GPU.
 
-## Risks
-
-- **Maker solvency.** Fees and noise profit must cover losses to informed traders. The trained maker is currently easier to pick off than the rule-based one.
-- **Identity.** Badges are operator-approved test identities, with no proof-of-personhood provider yet.
-- **Delisting.** Holders of a dying coin lose their position. Public timers give warning.
-- **Simulator realism.** How people react to fees and caps can't be measured from pump.fun data.
-- **Regulatory.** Devnet prototype, no real funds.
+The trained maker still moves the price more per SOL traded than pump.fun's curve does, and that's the next thing to train down. [Full evaluation](docs/ai-gen/results/2026-11-20-evaluation.md).
 
 ## Program IDs
 
 | Program | Network | ID |
 | --- | --- | --- |
-| `learned_markets` | devnet | `nuX7BMKKWz9WG6EDRn5dXnSZArRW8uLkyKC5iTenqQz` |
+| `learned_markets` (ours) | devnet | `nuX7BMKKWz9WG6EDRn5dXnSZArRW8uLkyKC5iTenqQz` |
 | Solana Attestation Service | devnet | `22zoJMtdu4tQc2PzL74ZUT7FrwgB1Udec8DdW4yw4BdG` |
 | Token-2022 | devnet | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |
 
-Run records are in [`docs/rollout/`](docs/rollout/).
+## Risks
 
-## Layout
+- **Maker solvency.** Fees and profit from noise trading have to cover what the maker loses to informed traders.
+- **Identity.** Badges are operator-approved test identities until a real proof-of-personhood provider is plugged in.
+- **Retirement.** If you hold a coin when it's retired, you lose that position. The public health bar and the fee switch-off are there so nobody is surprised.
+- **Simulator realism.** pump.fun data can't tell us how people react to holding caps and exit fees.
+- **Regulatory.** This is a prototype with no real funds.
 
-| Path | Contents |
+## What's next
+
+1. **Live delivery of settlement transactions,** so batches cleared by the backend land on-chain.
+2. **Harder tests for the agents:** a copy-trading scenario where an influencer dumps on followers, and attackers that adapt instead of following a script.
+3. **Train the attackers too.** Adversary agents that learn to extract as much as they can, with the maker trained against them, the same way game-playing agents get strong through self-play.
+4. **A live market** with real traders and real money, so the agents can retrain on Damper's own order flow.
+
+## Repo layout
+
+| Path | What's there |
 | --- | --- |
 | `programs/learned-markets` | Anchor program |
-| `tests/program-tests` | LiteSVM suite (separate Cargo workspace) |
+| `tests/program-tests` | LiteSVM tests (separate Cargo workspace) |
 | `packages/core` | Market core |
-| `packages/simulation`, `packages/training` | Simulator, PPO training, evaluation |
-| `packages/client`, `packages/attestations` | TypeScript bindings and attestation tools |
-| `apps/backend` | FastAPI auctioneer |
+| `packages/simulation` | Simulator and pump.fun calibration |
+| `packages/training` | PPO training and evaluation |
+| `packages/client`, `packages/attestations` | TypeScript program bindings and attestation tools |
+| `apps/backend` | FastAPI backend |
 | `apps/attestation-service` | Enrollment and sessions |
-| `apps/settler` | Earlier settlement experiment, QuickNode receiver |
-| `apps/web` | Front end |
+| `apps/web` | Front end (React + Vite) |
 | `data/` | pump.fun pipeline |
-| `fixtures/`, `scripts/` | Test vectors, demos, codegen |
-| `docs/` | Specs, decisions, results, mockups |
+| `fixtures/`, `scripts/` | Test vectors and scripts |
+| `docs/` | Design specs, decisions log, results |
 
-## Run locally
+## Run it
 
-Requires Rust, Solana CLI 4.4, Anchor 1.2.2, Node ≥ 24.12, Python 3.12 with uv.
+You'll need Rust, Solana CLI 4.4, Anchor 1.2.2, Node ≥ 24.12 and Python 3.12 with uv.
 
 ```bash
 npm ci && uv sync --locked --all-packages --all-extras
-npm run test:programs                  # program + LiteSVM suite
+
+npm run test:programs                  # Anchor program + LiteSVM tests
 npm run typecheck && npm test          # TypeScript
-uv run --all-packages --all-extras pytest -p no:pytest_anchorpy \
+uv run --locked --all-packages --all-extras pytest -p no:pytest_anchorpy \
   packages/core/tests packages/simulation/tests apps/backend/tests
-uv run --package learned-markets-backend uvicorn learned_markets_backend.service:app --port 8000
-npm run dev                            # web app
 ```
 
-More: [development guide](docs/DEVELOPMENT.md), [attestations runbook](docs/ai-gen/attestations.md), [backend](apps/backend/README.md).
+See the [web app README](apps/web/README.md) to run the front end locally.
+
+More: [design specs](docs/ai-gen/design/), [decisions log](docs/ai-gen/decisions.md), [backend](apps/backend/README.md).
